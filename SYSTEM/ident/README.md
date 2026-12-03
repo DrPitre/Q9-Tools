@@ -80,8 +80,9 @@ xcrun clang -std=c11 -Wall -Wextra -Werror SYSTEM/ident/ident.c -o /tmp/q9-ident
 python3 SYSTEM/ident/tests/module_formats_test.py [optional-reference-module ...]
 ```
 
-The host reports the first module in a file. Concatenated module scanning is
-not implemented. Q9 supports both resident `-m` inspection and files through IOMan/RFM. Inspection never loads or
+File inspection reports every module in a concatenated stream such as `q9boot`,
+advancing by each module’s declared size. Truncated modules and trailing bytes
+return failure; CRC/parity failures are reported while scanning continues. Q9 supports both resident `-m` inspection and files through IOMan/RFM. Inspection never loads or
 executes foreign code. A CRC or parity failure produces a nonzero exit status.
 
 References: [OS-9 signatures](https://raw.githubusercontent.com/file/file/master/magic/Magdir/os9),

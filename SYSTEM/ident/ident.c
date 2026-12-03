@@ -158,10 +158,12 @@ static int identify_other(FILE *input, const char *path, int quiet)
     return -1;
 }
 
+struct ident_file_source { FILE *input; unsigned long base; };
 static int ident_file_read(void *ctx, unsigned long offset, void *buffer, unsigned int count)
 {
-    FILE *input = ctx;
-    return fseek(input, (long)offset, SEEK_SET) || fread(buffer, 1, count, input) != count;
+    struct ident_file_source *source = ctx;
+    return fseek(source->input, (long)(source->base + offset), SEEK_SET) ||
+           fread(buffer, 1, count, source->input) != count;
 }
 
 static int identify(const char *path, int quiet)
@@ -169,25 +171,33 @@ static int identify(const char *path, int quiet)
     struct q9_ident_info m;
     FILE *input = fopen(path, "rb");
     long extent;
-    int result;
+    int result, status = 0;
+    struct ident_file_source source;
     if (!input) { fprintf(stderr, "unable to open file \"%s\"\015", path); return 1; }
     result = identify_other(input, path, quiet);
     if (result >= 0) { fclose(input); return result; }
     if (fseek(input, 0, SEEK_END) || (extent = ftell(input)) < 0) { fclose(input); return 1; }
-    result = q9_ident_parse(ident_file_read, input, (unsigned long)extent, &m);
-    fclose(input);
-    if (result) { fprintf(stderr, "ident: invalid, unsupported or truncated module '%s'\015", path); return 1; }
-    if (quiet) printf("%s %08lx %04x $%06lx %c %s\015", m.name, m.size, m.type_lang, m.crc,
-                      m.good_crc && m.good_parity ? '.' : '?', m.format);
-    else {
-        printf("Format: %s\015Header for: %s\015", m.format, m.name);
-        printf("Module size: $%08lx  Edition: %u\015", m.size, m.edition);
-        printf("Type: %s  Language: %u  Access: $%04x\015", type_name(m.type_lang >> 8), m.type_lang & 255, m.access);
-        printf("Module CRC: $%06lx %s CRC\015Header parity: %s parity\015", m.crc,
-               m.good_crc ? "Good" : "Bad", m.good_parity ? "Good" : "Bad");
-        if (m.exec) printf("Execution offset: $%08lx  Data size: $%08lx  Stack: $%08lx\015", m.exec, m.data, m.stack);
+    source.input = input; source.base = 0;
+    if (!extent) { fclose(input); return 1; }
+    while (source.base < (unsigned long)extent) {
+        result = q9_ident_parse(ident_file_read, &source, (unsigned long)extent - source.base, &m);
+        if (result) { fprintf(stderr, "ident: invalid, unsupported or truncated module '%s' at offset $%lX\015", path, source.base); status = 1; break; }
+        if (source.base && !quiet) putchar('\015');
+        if (quiet) printf("%s %08lx %04x $%06lx %c %s\015", m.name, m.size, m.type_lang, m.crc,
+                          m.good_crc && m.good_parity ? '.' : '?', m.format);
+        else {
+            printf("Format: %s\015Header for: %s\015", m.format, m.name);
+            printf("Module size: $%08lx  Edition: %u\015", m.size, m.edition);
+            printf("Type: %s  Language: %u  Access: $%04x\015", type_name(m.type_lang >> 8), m.type_lang & 255, m.access);
+            printf("Module CRC: $%06lx %s CRC\015Header parity: %s parity\015", m.crc,
+                   m.good_crc ? "Good" : "Bad", m.good_parity ? "Good" : "Bad");
+            if (m.exec) printf("Execution offset: $%08lx  Data size: $%08lx  Stack: $%08lx\015", m.exec, m.data, m.stack);
+        }
+        status |= m.good_crc && m.good_parity ? 0 : 1;
+        source.base += m.size;
     }
-    return m.good_crc && m.good_parity ? 0 : 1;
+    if (fclose(input)) status = 1;
+    return status;
 }
 
 //-------------------------------------------------------------------------------------------------

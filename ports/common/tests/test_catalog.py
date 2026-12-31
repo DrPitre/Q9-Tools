@@ -16,8 +16,9 @@ class CatalogTests(unittest.TestCase):
         base = catalog.commands(native=False)
         native = catalog.commands(native=True)
         self.assertEqual(native['fbrowse']['source'], 'APPS/fbrowse/fbrowse.c')
-        self.assertNotIn('fbrowse', base)
-        self.assertEqual({name: entry for name, entry in native.items() if name != 'fbrowse'}, base)
+        self.assertEqual(native['gshell']['source'], 'APPS/gshell/gshell.c')
+        self.assertEqual({name: entry for name, entry in native.items()
+                          if name not in {'fbrowse', 'gshell'}}, base)
         self.assertTrue({'devs', 'paths', 'pd'} <= base.keys())
         for selection in (base, native):
             self.assertEqual(selection['alias']['source'], 'SYSTEM/alias/alias.c')

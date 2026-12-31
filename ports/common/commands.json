@@ -8,6 +8,11 @@
     "stack": 8192,
     "native_only": true
   },
+  "gshell": {
+    "source": "APPS/gshell/gshell.c",
+    "stack": 8192,
+    "native_only": true
+  },
   "free": {
     "source": "SYSTEM/free/free.c",
     "stack": 8192

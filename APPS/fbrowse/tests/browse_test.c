@@ -113,6 +113,7 @@ static struct result call4(unsigned svc, uint64_t a, uint64_t b, uint64_t c, uin
             return ret(0);
         }
         static const unsigned actions[][2] = {
+            {125, 12}, {170, 12}, {125, 12}, /* Home, Apps, then Home. */
             {28, 48}, {28, 48}, {28, 48}, /* slow selection, then double-click CMDS */
             {28, 48}, {28, 48}, /* double-click mdir */
             {70, 12},           /* volume list */
@@ -137,7 +138,7 @@ static struct result call4(unsigned svc, uint64_t a, uint64_t b, uint64_t c, uin
         return ret(0);
     }
     if (svc == Q9A_I_GETSTT && b == Q9A_SS_READY)
-        return ret((launches && !reads) || presses == 8 ? 1 : -246);
+        return ret((launches && !reads) || presses == 11 ? 1 : -246);
     if (svc == Q9A_I_READ) {
         char *key = (void *)(uintptr_t)b;
         *key = reads++ ? 'q' : '\r';

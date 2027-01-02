@@ -1,0 +1,29 @@
+name: GShell file operations
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Q9-Forge/Q9-OS
+          ref: 31a7d493fb91f41fc5c6d2d0f94b839231ffecb9
+          path: build/ci-deps/Q9-OS
+          persist-credentials: false
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang lld llvm
+      - name: Build and test
+        run: |
+          export Q9_OS_ROOT="$GITHUB_WORKSPACE/build/ci-deps/Q9-OS"
+          python3 APPS/fbrowse/tests/browse_test.py

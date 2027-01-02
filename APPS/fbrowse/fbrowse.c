@@ -1,5 +1,6 @@
 /* A graphical directory browser for native WINMAN window paths. */
 #include <dir.h>
+#include <q9errno.h>
 #include <modes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,18 @@
 enum { WIDTH = 320, LIST_TOP = 44, ROW_HEIGHT = 15, PAGE = 8, PATH_SIZE = 256, DOUBLE_CLICK_TICKS = 40 };
 enum { DESKTOP, PANEL, ROW_ALT, SELECTED, INK, MUTED, ACCENT, GOLD, LINE };
 enum { UNKNOWN, FOLDER, FILE_ENTRY, INACCESSIBLE };
+enum { NORMAL, ACTIONS, PASTE_NAME, RENAME_NAME, NEW_FOLDER, CONFIRM_DELETE };
+enum { COPY, MOVE, PASTE, RENAME, DELETE, MKDIR };
+static const char *const action_labels[] = {"Copy", "Move", "Paste", "Rename", "Delete", "New folder"};
+
+enum { PLACE_UP, PLACE_VOLUMES, PLACE_HOME, PLACE_APPS, PLACE_REFRESH, PLACE_HIDDEN };
+static const struct {
+    unsigned x, width;
+    const char *name;
+} places[] = {
+    {8, 28, "Up"}, {40, 64, "Volumes"}, {108, 40, "Home"},
+    {152, 40, "Apps"}, {196, 64, "Refresh"}, {264, 48, "Dots"}
+};
 
 struct entry {
     char name[Q9_DIR_NAME_MAX];
@@ -26,6 +39,13 @@ struct listing {
 static struct listing list;
 static size_t selected, first;
 static char directory[PATH_SIZE], status[80];
+static int apps_place, dialog;
+static struct {
+    char path[PATH_SIZE];
+    int move;
+} clipboard;
+static char edit_name[Q9_DIR_NAME_MAX], edit_source[PATH_SIZE];
+static unsigned edit_length, edit_kind;
 static uint8_t commands[4096];
 static unsigned used;
 static uint32_t mouse_sequence, mouse_wheel, last_click;
@@ -142,6 +162,7 @@ static int open_directory(const char *path)
         return 0;
     }
     strcpy(directory, paths.data);
+    if (strcmp(path, ".")) apps_place = !strcmp(path, "/dd/CMDS");
     display_list(next, 0);
     return 1;
 }
@@ -170,15 +191,21 @@ static void open_volumes(void)
     display_list(next, 1);
 }
 
+static int child_path(char path[PATH_SIZE], const char *name)
+{
+    size_t n = strlen(directory);
+    const char *separator = n && directory[n-1] == '/' ? "" : "/";
+    int length = snprintf(path, PATH_SIZE, "%s%s%s", directory, separator, name);
+    return length >= 0 && length < PATH_SIZE;
+}
+
 static int entry_path(char path[PATH_SIZE], const struct entry *entry)
 {
     if (volumes) {
         strcpy(path, entry->name);
         return 1;
     }
-    const char *separator = directory[strlen(directory) - 1] == '/' ? "" : "/";
-    int n = snprintf(path, PATH_SIZE, "%s%s%s", directory, separator, entry->name);
-    return n >= 0 && n < PATH_SIZE;
+    return child_path(path, entry->name);
 }
 
 static unsigned kind(struct entry *entry)
@@ -191,17 +218,44 @@ static unsigned kind(struct entry *entry)
     return entry->kind;
 }
 
+static void draw_dialog(void)
+{
+    rect(24, 48, 272, 112, DESKTOP);
+    rect(25, 49, 270, 110, PANEL);
+    if (dialog == ACTIONS) {
+        label(34, 55, "File actions", 28, INK);
+        for (unsigned i = 0; i < sizeof action_labels / sizeof action_labels[0]; ++i)
+            button(34 + (i % 2) * 126, 73 + (i / 2) * 21, 116, action_labels[i], 0);
+        return;
+    }
+    const char *title = dialog == PASTE_NAME ? (clipboard.move ? "Move here as" : "Copy here as") :
+                        dialog == RENAME_NAME ? "Rename to" :
+                        dialog == NEW_FOLDER ? "New folder name" : "Permanently delete?";
+    label(34, 56, title, 31, INK);
+    rect(34, 76, 252, 24, DESKTOP);
+    unsigned start = edit_length > 29 ? edit_length - 29 : 0;
+    label(40, 84, edit_name + start, 29, INK);
+    if (dialog != CONFIRM_DELETE)
+        rect(40 + (edit_length - start) * 8, 95, 6, 1, ACCENT);
+    label(34, 108, dialog == CONFIRM_DELETE && edit_kind == FOLDER ?
+          "Only empty folders can be deleted" : dialog == CONFIRM_DELETE ? "This cannot be undone" :
+          "Enter to confirm   Esc to cancel", 31, MUTED);
+    button(34, 131, 78, "Cancel", 0);
+    button(210, 131, 76, dialog == CONFIRM_DELETE ? "Delete" : "OK", 1);
+}
+
 static void draw(void)
 {
     if (native_text)
         command((const uint8_t *)"\033\146", 2);
     rect(0, 0, WIDTH, 200, DESKTOP);
-    button(8, 6, 28, "Up", 0);
-    button(42, 6, 68, "Volumes", volumes);
-    button(116, 6, 68, "Refresh", 0);
-    if (!volumes)
-        button(190, 6, 62, "Hidden", show_hidden);
-    label(266, 10, "FILES", 5, ACCENT);
+    for (unsigned i = 0; i < sizeof places / sizeof places[0]; ++i) {
+        if (volumes && i == PLACE_HIDDEN) continue;
+        int active = i == PLACE_VOLUMES ? volumes :
+                     i == PLACE_APPS ? !volumes && apps_place :
+                     i == PLACE_HIDDEN && show_hidden;
+        button(places[i].x, 6, places[i].width, places[i].name, active);
+    }
     rect(8, 26, 304, 14, PANEL);
     const char *path = volumes ? "Volumes" : directory;
     size_t n = strlen(path);
@@ -233,12 +287,16 @@ static void draw(void)
     button(8, 169, 53, "Prev", 0);
     button(67, 169, 53, "Next", 0);
     char count[32];
-    snprintf(count, sizeof count, "%lu / %lu", (unsigned long)(list.count ? selected + 1 : 0),
+    snprintf(count, sizeof count, "%lu/%lu", (unsigned long)(list.count ? selected + 1 : 0),
              (unsigned long)list.count);
-    label(128, 173, count, 15, MUTED);
+    label(125, 173, count, 5, MUTED);
+    if (!volumes)
+        button(170, 169, 83, "Actions", dialog == ACTIONS);
     if (list.count)
         button(259, 169, 53, kind(&list.entries[selected]) == FOLDER ? "Open" : "Run", 1);
-    label(8, 190, status[0] ? status : "Alt-Tab Switch  |  Q Close", 38, MUTED);
+    label(8, 190, status[0] ? status : clipboard.path[0] ?
+          "P Paste here   E Rename   X Delete" : "C Copy  M Move  N Folder  Q Close", 38, MUTED);
+    if (dialog != NORMAL) draw_dialog();
     command((const uint8_t *)"\033\172", 2);
     flush();
 }
@@ -401,8 +459,176 @@ static void page(int forward)
     select_entry(first + row);
 }
 
+/* An exclusive destination prevents overwrites even after a collision
+ * with a second process. Keep the source locked until the readback succeeds. */
+static int64_t read_chunk(path_id path, uint8_t *buffer, unsigned size)
+{
+    unsigned used = 0;
+    while (used < size) {
+        int64_t n = call3(Q9A_I_READ, path, (uintptr_t)(buffer + used), size - used).value;
+        if (n == -Q9_ERR_EOF || !n) break;
+        if (n < 0) return n;
+        used += (unsigned)n;
+    }
+    return used;
+}
+
+static const char *transfer_file(const char *destination)
+{
+    const char *source = clipboard.path;
+    int64_t input = call(Q9A_I_OPEN, (uintptr_t)source, FAM_READ | FAM_SHARE).value;
+    if (input < 0) return "Could not open source file";
+    int64_t output = call4(Q9A_I_CREATE, (uintptr_t)destination,
+                           FAM_READ | FAM_WRITE | FAM_SHARE | Q9A_MODE_EXCL, 0x333, 0).value;
+    if (output < 0) {
+        (void)call(Q9A_I_CLOSE, input, 0);
+        return output == -Q9_ERR_CEF ? "A file with that name already exists" : "Could not create destination";
+    }
+    uint8_t bytes[1024], check[1024];
+    int64_t n = 0;
+    const char *error = NULL;
+    while (!quit && (n = read_chunk(input, bytes, sizeof bytes)) > 0) {
+        unsigned written = 0;
+        while (written < (unsigned)n) {
+            int64_t count = call3(Q9A_I_WRITE, output, (uintptr_t)(bytes + written),
+                                  (unsigned)n - written).value;
+            if (count <= 0) { error = "Could not write destination"; break; }
+            written += (unsigned)count;
+        }
+        if (error) break;
+    }
+    if (!quit && !error && n < 0) error = "Could not read source";
+    if (!quit && !error && (call(Q9A_I_SEEK, input, 0).value || call(Q9A_I_SEEK, output, 0).value))
+        error = "Could not verify destination";
+    while (!quit && !error) {
+        n = read_chunk(input, bytes, sizeof bytes);
+        int64_t copied = read_chunk(output, check, sizeof check);
+        if (n < 0 || n != copied || memcmp(bytes, check, (size_t)n))
+            error = "Copy readback failed";
+        if (n <= 0) break;
+    }
+    if (call(Q9A_I_CLOSE, output, 0).value && !error) error = "Could not save destination";
+    if (call(Q9A_I_CLOSE, input, 0).value && !error) error = "Could not close source";
+    if (quit || error) {
+        if (call(Q9A_I_DELETE, (uintptr_t)destination, 0).value) return "Transfer failed; check destination";
+        return error ? error : "Transfer canceled";
+    }
+    if (!clipboard.move) return "File copied";
+    if (call(Q9A_I_DELETE, (uintptr_t)source, 0).value) return "Copied; original could not be removed";
+    clipboard.path[0] = 0;
+    return "File moved";
+}
+
+static int valid_leaf(const char *name, unsigned length)
+{
+    if (!length || name[0] == ' ' || name[length-1] == '.' || name[length-1] == ' ')
+        return 0;
+    for (unsigned i = 0; i < length; ++i)
+        if (name[i] < 32 || name[i] > 126 || strchr("/\\:*?\"<>|", name[i])) return 0;
+    return 1;
+}
+
+static void begin_edit(int mode, const char *initial)
+{
+    keyboard_escape = 0;
+    dialog = mode;
+    snprintf(edit_name, sizeof edit_name, "%s", initial);
+    edit_length = strlen(edit_name);
+}
+
+static void confirm_edit(void)
+{
+    const char *message;
+    char destination[PATH_SIZE];
+    if (dialog != CONFIRM_DELETE && (!valid_leaf(edit_name, edit_length) ||
+        !child_path(destination, edit_name))) {
+        strcpy(status, "Enter a valid name");
+        return;
+    }
+    switch (dialog) {
+    case PASTE_NAME:
+        message = transfer_file(destination);
+        break;
+    case RENAME_NAME:
+        message = rename(edit_source, destination) ? "Could not rename entry" : "Entry renamed";
+        break;
+    case NEW_FOLDER:
+        message = call4(Q9A_I_MAKDIR, (uintptr_t)destination, FAM_WRITE, 0x333, 0).value < 0 ?
+                  "Could not create folder" : "Folder created";
+        break;
+    default:
+        message = call(Q9A_I_DELETE, (uintptr_t)edit_source, edit_kind == FOLDER ? FAM_DIR : 0).value < 0 ?
+                  (edit_kind == FOLDER ? "Could not delete; folder may not be empty" : "Could not delete file") :
+                  "Entry deleted";
+        break;
+    }
+    dialog = NORMAL;
+    refresh();
+    snprintf(status, sizeof status, "%s", message);
+}
+
+static void file_action(unsigned action)
+{
+    dialog = NORMAL;
+    if (volumes) return;
+    if (action == MKDIR) {
+        begin_edit(NEW_FOLDER, "");
+        return;
+    }
+    if (action == PASTE) {
+        if (!clipboard.path[0]) strcpy(status, "Copy or move a file first");
+        else begin_edit(PASTE_NAME, strrchr(clipboard.path, '/') + 1);
+        return;
+    }
+    if (!list.count) return;
+    struct entry *entry = &list.entries[selected];
+    edit_kind = kind(entry);
+    if (edit_kind == INACCESSIBLE || !entry_path(edit_source, entry)) {
+        strcpy(status, "Entry is unavailable");
+        return;
+    }
+    if (action == COPY || action == MOVE) {
+        if (edit_kind != FILE_ENTRY) {
+            strcpy(status, "Select a file to copy or move");
+            return;
+        }
+        strcpy(clipboard.path, edit_source);
+        clipboard.move = action == MOVE;
+        strcpy(status, "Browse to a folder and choose Paste");
+    } else {
+        begin_edit(action == RENAME ? RENAME_NAME : CONFIRM_DELETE, entry->name);
+    }
+}
+
+static const char action_keys[] = "cmpexn";
+
+static int edit_key(int key)
+{
+    if (key == 27 || (dialog == CONFIRM_DELETE && (key == 'n' || key == 'N'))) {
+        dialog = NORMAL;
+        strcpy(status, "Canceled");
+    } else if (dialog == ACTIONS) {
+        if (key >= 'A' && key <= 'Z') key += 'a' - 'A';
+        const char *shortcut = key ? strchr(action_keys, key) : NULL;
+        if (!shortcut) return 0;
+        file_action((unsigned)(shortcut - action_keys));
+    } else if (key == '\r' || key == '\n' ||
+               (dialog == CONFIRM_DELETE && (key == 'y' || key == 'Y'))) {
+        confirm_edit();
+    } else if (dialog != CONFIRM_DELETE && (key == 8 || key == 127 || key == 21)) {
+        if (key == 21) edit_length = 0;
+        else if (edit_length) --edit_length;
+        edit_name[edit_length] = 0;
+    } else if (dialog != CONFIRM_DELETE && key >= 32 && key < 127 && edit_length+1 < sizeof edit_name) {
+        edit_name[edit_length++] = (char)key;
+        edit_name[edit_length] = 0;
+    } else return 0;
+    return 1;
+}
+
 static int key_action(int key)
 {
+    if (dialog != NORMAL) return edit_key(key);
     if (keyboard_escape == 2) {
         keyboard_escape = 0;
         if (key == 'A') select_entry(selected ? selected - 1 : 0);
@@ -422,8 +648,16 @@ static int key_action(int key)
     case '\r': case '\n': activate(); break;
     case 8: case 127: parent(); break;
     case 'v': case 'V': open_volumes(); break;
+    case 'd': case 'D': open_directory("/dd"); break;
+    case 'a': case 'A': open_directory("/dd/CMDS"); break;
     case 'r': case 'R': refresh(); break;
     case 'h': case 'H': toggle_hidden(); break;
+    case 'c': case 'C': file_action(COPY); break;
+    case 'm': case 'M': file_action(MOVE); break;
+    case 'p': case 'P': file_action(PASTE); break;
+    case 'e': case 'E': file_action(RENAME); break;
+    case 'x': case 'X': file_action(DELETE); break;
+    case 'n': case 'N': file_action(MKDIR); break;
     case '-': page(0); break;
     case '+': page(1); break;
     default: return 0;
@@ -435,12 +669,33 @@ static int click(unsigned x, unsigned y)
 {
     int was_pending = pending_click;
     pending_click = 0;
-    if (y >= 6 && y < 22) {
-        if (x >= 8 && x < 36) parent();
-        else if (x >= 42 && x < 110) open_volumes();
-        else if (x >= 116 && x < 184) refresh();
-        else if (!volumes && x >= 190 && x < 252) toggle_hidden();
+    if (dialog == ACTIONS) {
+        if (y >= 73 && y < 136) {
+            unsigned row = (y - 73) / 21;
+            if (y - 73 - row*21 < 16) {
+                if (x >= 34 && x < 150) { file_action(2*row); return 1; }
+                if (x >= 160 && x < 276) { file_action(2*row+1); return 1; }
+            }
+        }
+        dialog = NORMAL;
+    } else if (dialog != NORMAL) {
+        if (y < 131 || y >= 147) return 0;
+        if (x >= 34 && x < 112) dialog = NORMAL;
+        else if (x >= 210 && x < 286) confirm_edit();
         else return 0;
+    } else if (y >= 6 && y < 22) {
+        unsigned i = 0;
+        while (i < sizeof places / sizeof places[0] &&
+               x - places[i].x >= places[i].width) ++i;
+        switch (i) {
+        case PLACE_UP: parent(); break;
+        case PLACE_VOLUMES: open_volumes(); break;
+        case PLACE_HOME: open_directory("/dd"); break;
+        case PLACE_APPS: open_directory("/dd/CMDS"); break;
+        case PLACE_REFRESH: refresh(); break;
+        case PLACE_HIDDEN: if (volumes) return 0; toggle_hidden(); break;
+        default: return 0;
+        }
     } else if (y >= LIST_TOP && y < LIST_TOP + PAGE * ROW_HEIGHT && x >= 8 && x < 312) {
         size_t row = first + (y - LIST_TOP) / ROW_HEIGHT;
         if (row >= list.count)
@@ -456,6 +711,7 @@ static int click(unsigned x, unsigned y)
     } else if (y >= 169 && y < 185) {
         if (x >= 8 && x < 61) page(0);
         else if (x >= 67 && x < 120) page(1);
+        else if (x >= 170 && x < 253 && !volumes) dialog = ACTIONS;
         else if (x >= 259 && x < 312) activate();
         else return 0;
     } else {
@@ -486,6 +742,11 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    const char *pane = paths[0].device + (paths[0].device[0] == '/');
+    if (!strcmp(pane, "term") || !strcmp(pane, "w1")) {
+        fputs("fbrowse: open a separate pane with <>>>/w &\r\n", stderr);
+        return 1;
+    }
     struct q9a_canvas_mouse mouse;
     if (!mouse_position(&mouse)) {
         fputs("fbrowse: needs a WINMAN window\r\n", stderr);
@@ -515,7 +776,7 @@ int main(int argc, char **argv)
         uint32_t wheel = read_wheel();
         int32_t scroll = (int32_t)(wheel - mouse_wheel);
         mouse_wheel = wheel;
-        if (scroll && mouse.inside && mouse.y >= LIST_TOP && mouse.y < LIST_TOP + PAGE * ROW_HEIGHT) {
+        if (dialog == NORMAL && scroll && mouse.inside && mouse.y >= LIST_TOP && mouse.y < LIST_TOP + PAGE * ROW_HEIGHT) {
             pending_click = 0;
             size_t step = scroll > 0 ? (uint32_t)scroll : 0u - (uint32_t)scroll;
             select_entry(scroll < 0 ? selected + step : selected > step ? selected - step : 0);
